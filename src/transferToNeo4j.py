@@ -200,12 +200,14 @@ def transfer_links_to_neo4j() -> None:
 
     print("Starting notices")
 
-    for coll_name in ["merimee", "palissy", "joconde"]:
+    notice_collections = getenv("DOC_COLLECTIONS").split(",")
+
+    for coll_name in notice_collections:
         print(coll_name)
         create_notices(arangodb, curr_driver, coll_name)
 
     print("Starting source to concepts")
 
-    for coll_name in ["merimee", "palissy", "joconde"]:
+    for coll_name in notice_collections:
         print(coll_name)
         associate_source_and_concept(arangodb, curr_driver, coll_name)
