@@ -1,131 +1,152 @@
 from os import getenv
 from arango import ArangoClient, database
 from dotenv import load_dotenv
-
 import spacy
-from spacy.tokens import Doc
+import numpy as np
+from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
+from spacy.tokens import Doc
+from torch import Tensor
 
+# Load spaCy for tokenization (exact matching)
 spacy.prefer_gpu()
+nlp: spacy.Language = spacy.load("fr_core_news_sm")  # Lightweight model for tokenization only
 
-def ragged_mean(tensor):
-    # Sum all values in the Ragged tensor
-    total = tensor.data.sum(axis=0)
-    # Count the number of elements (non-padding)
-    count = (tensor.lengths > 0).sum()
-    # Compute the mean
-    return total / count
+# Load SentenceTransformer for semantic similarity
+sentence_model = SentenceTransformer('dangvantuan/sentence-camembert-large')  # French fine-tuned model
+MAX_LENGTH = 256  #maximum number of tokens for this model
+EXACT_WEIGHT = 0.2
 
-def hybrid_similarity(doc, concept, exact_weight=0.5, semantic_weight=0.5):
+
+def hybrid_similarity(doc, concept, doc_embedding, concept_embedding, exact_weight=0.5, semantic_weight=0.5):
     """
-    Hybrid metric of similarity between a document and a thesaurus term
-    :param doc:
-    :param concept:
-    :param exact_weight:
-    :param semantic_weight:
-    :return:
+    Hybrid metric of similarity between a document and a thesaurus term.
+    Uses spaCy for exact matching and SentenceTransformer for semantic similarity.
     """
-    # Exact matching TODO : Find inclusion, not intersection
+    # Exact matching (using spaCy)
     tokens1 = {token.lemma_.lower() for token in doc}
     tokens2 = {token.lemma_.lower() for token in concept}
     exact_matches = len(tokens1.intersection(tokens2))
     exact_score = exact_matches / min(len(tokens1), len(tokens2)) if tokens1 or tokens2 else 0.0
 
-    # Semantic similarity using transformer embeddings
-    print(dir(doc._.trf_data))
-    doc_embeddings = doc._.trf_data.last_hidden_layer_state
-    concept_embeddings = concept._.trf_data.last_hidden_layer_state
-
-    # Compute the mean of the Ragged tensors
-    doc_mean = ragged_mean(doc_embeddings).reshape(1, -1)
-    concept_mean = ragged_mean(concept_embeddings).reshape(1, -1)
-
-    # Compute cosine similarity
-    semantic_score = cosine_similarity(doc_mean, concept_mean)[0][0]
+    # Semantic similarity (using SentenceTransformer)
+    semantic_score = cosine_similarity([doc_embedding], [concept_embedding])[0][0]
 
     # Hybrid score
     return (exact_weight * exact_score) + (semantic_weight * semantic_score)
 
-def link_document_coll_with_thesaurus(db: database.StandardDatabase, thesaurus_name : str, document_collection_name : str, nlp : spacy.Language):
+def link_document_coll_with_thesaurus(db: database.StandardDatabase, thesaurus_name: str,
+                                      document_collection_name: str):
     """
-    From a thesaurus name and collection name, search all links through word tokenization between a document and the concept names of a thesaurus.
-    :param db: ArangoDB database API wrapper
-    :param thesaurus_name:
-    :param document_collection_name:
-    :param nlp: Spacy language model instance.
-    :return:
+    Links documents to thesaurus terms using hybrid similarity.
     """
     edge_collection_name = f"{document_collection_name}_linking"
 
     if not db.has_collection(thesaurus_name):
         print(f"The {thesaurus_name} collection is not in the database")
-
+        return
     if not db.has_collection(document_collection_name):
         print(f"The {document_collection_name} collection is not in the database")
+        return
 
     thesaurus_coll = db.collection(thesaurus_name)
-    document_collection : database.StandardCollection = db.collection(document_collection_name)
+    document_collection = db.collection(document_collection_name)
 
     if db.has_collection(edge_collection_name):
         edge_collection: database.StandardCollection = db.collection(edge_collection_name)
     else:
         edge_collection: database.StandardCollection = db.create_collection(edge_collection_name, edge=True)
 
-    name_to_id_thesaurus_map = {}
-    for term in thesaurus_coll.all():
-        # Check if the term is not empty, too short to be meainingful or only numbers
-        if term['name'] is not None and term['name'] != "" and len(term['name']) > 2 and not term['name'].replace('.', '').isdigit():
-            name_to_id_thesaurus_map[term['name']] = term['_id']
+    concepts = list(thesaurus_coll.all())
 
-    thesaurus_terms_patterns : list[Doc] = cleanup_term_list([nlp(term) for term in name_to_id_thesaurus_map.keys()])
+    #Concepts will be parsed repeatedly so we store their tokenized and vectorized representation in advance
+    # to prevent a great deal of unnecessary computations
+    print("Tokenizing and encoding concepts")
 
+    nlp_concepts: list[Doc] = list(nlp.pipe([concept["name"] for concept in concepts]))
+    concepts, nlp_concepts = cleanup_term_list(concepts, nlp_concepts) # Removing unwanted concepts and tokens
+
+    trf_concepts: list[np.ndarray[tuple, np.dtype]] = [sentence_model.encode(concept.text, convert_to_tensor=False)
+                                                       for concept in nlp_concepts]
+    print("Done")
+    # Create edges based on hybrid similarity
     documents = list(document_collection.all())
-
     for document in documents:
-        for question in document:
+        for question in document: # Each document is a JSON file with questions as the highest order field
             if question in ["HOW", "WHERE", "WHEN", "WHO", "WHY", "WHICH", "WHAT"]:
                 for source in document[question]:
-                    if document[question][source]["value"] is not None and document[question][source]["value"].replace(" ", "") != "":
+                    if document[question][source]["value"] is not None and document[question][source]["value"].replace(" ", "") != "" and len(document[question][source]["value"]) > 2 or document[question][source]["value"].replace('.', '').isdigit():
+                        # Ignoring small or empty fields or numerical values
                         text = nlp(document[question][source]["value"])
+                        chunks = []
+                        if len(text) > MAX_LENGTH:  # We have to many tokens
+                            for i in range(0, len(text), MAX_LENGTH):
+                                chunks.append(text[i: i + MAX_LENGTH])
+                        else:
+                            chunks.append(text)
                         if len(text) > 0:
-                            for term in thesaurus_terms_patterns:
-                                if hybrid_similarity(text, term, exact_weight=0.7, semantic_weight=0.3) > 0.8:
-                                    edge_collection.insert(
-                                        {"_from": document["_id"], "_to": name_to_id_thesaurus_map[term.text],
-                                         "question": question,
-                                         "source": source}
-                                    )
+                            for chunk in chunks:
+                                doc_embedding = sentence_model.encode(chunk.text, convert_to_tensor=False)
+                                for j, concept in enumerate(nlp_concepts):
+                                    score = hybrid_similarity(chunk, concept, doc_embedding, trf_concepts[j],
+                                                              exact_weight=EXACT_WEIGHT,
+                                                              semantic_weight=1 - EXACT_WEIGHT)
+                                    if score > 0.6:  # Arbitrary hreshold for creating a link
+                                        # Edges contain provenance information for safekeeping
+                                        edge = {
+                                            "_from": document['_id'],
+                                            "_to": concepts[j]['_id'],
+                                            "question": question,
+                                            "source": source,
+                                            "score": str(score),
+                                            "type": "hybrid_similarity",
+                                            "exact_weight": str(EXACT_WEIGHT),
+                                            "semantic_weight": str(1 - EXACT_WEIGHT)
+                                        }
+                                        print(f"{text.text} <=> {concept.text} = {score}")
+                                        print(concepts[j]["name"])
+                                        edge_collection.insert(edge)
 
-def cleanup_term_list(nlp_doc_list : list[Doc]) -> list[Doc]:
+
+def cleanup_term_list(concepts : list, nlp_doc_list: list[Doc]) -> tuple[list, list[Doc]]:
     """
     Removes unwanted terms from a list of thesaurus concepts.
     Namely : Single digits, Concepts containing only an Auxilliary term or determinant.
+    :param concepts: A list containing ArangoDB documents
     :param nlp_doc_list: A list containing tokenized spacy documents
     :return: The same list but cleaned up
     """
-
-    for doc in nlp_doc_list :
+    index = 0
+    while index < len(nlp_doc_list):
+        doc = nlp_doc_list[index]
         if len(doc) == 0: # Document is empty
-            nlp_doc_list.remove(doc)
-        elif len(doc) == 1: # Document contains a single token
+            nlp_doc_list.pop(index)
+            concepts.pop(index)
+        elif len(doc) == 1:  # Document contains a single token
             # We check if the token is irrelevant when alone : tags from https://universaldependencies.org/u/pos/
-            if doc[0].pos_ in ["AUX", "DET", "PRON", "SYM", "CCONJ", "ADP", "PUNCT", "NUM"]:
-                print(doc)
-                nlp_doc_list.remove(doc)
+            if doc[0].pos_ in ["AUX", "DET", "PRON", "SYM", "CCONJ", "ADP", "PUNCT", "NUM"] or len(doc.text) < 3 or doc.text.replace('.', '').isdigit():
+                print(f"{doc[0]} is a {doc[0].pos_}")
+                nlp_doc_list.pop(index)
+                concepts.pop(index)
+            else:
+                index += 1
+        else:
+            index += 1
 
-    return nlp_doc_list
+    return concepts, nlp_doc_list
 
 
 def link_all_notices() -> None:
     """
-    Manages linking all notice collections defined in the .env, to all the available thesaurus in the database.
-    Results are stored in the associated linking collection in the database itself.
+    Links all notice collections to thesaurus collections in the database.
     """
-
     load_dotenv()
-    client: ArangoClient = ArangoClient(hosts=getenv("DB_ADDRESS"))
-    db: database.StandardDatabase = client.db(getenv("DB_NAME"), username=getenv("DB_USER"),
-                                              password=getenv("DB_PASSWORD"))
+    client = ArangoClient(hosts=getenv("DB_ADDRESS"))
+    db = client.db(
+        getenv("DB_NAME"),
+        username=getenv("DB_USER"),
+        password=getenv("DB_PASSWORD")
+    )
 
     notice_collections = getenv("DOC_COLLECTIONS").split(",")
 
@@ -134,19 +155,13 @@ def link_all_notices() -> None:
         if db.has_collection(edge_coll):
             db.collection(edge_coll).truncate()
 
-    thesaurus_collections = []
-
-    for collection in db.collections():
-        if collection["name"].find("th") == 0 and collection["name"].find("_relations") == -1:  # It is a thesaurus
-            thesaurus_collections.append(collection["name"])
-
-    french_nlp = spacy.load("fr_dep_news_trf")
-
-    # Register the `trf_data` extension
-    if not Doc.has_extension("trf_data"):
-        Doc.set_extension("trf_data", default=None)
+    thesaurus_collections = [
+        collection["name"]
+        for collection in db.collections()
+        if collection["name"].startswith("th") and "_relations" not in collection["name"]
+    ]
 
     for document_collection in notice_collections:
         for theso_collection in thesaurus_collections:
             print(theso_collection)
-            link_document_coll_with_thesaurus(db, theso_collection, document_collection, french_nlp)
+            link_document_coll_with_thesaurus(db, theso_collection, document_collection)
