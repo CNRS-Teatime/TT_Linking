@@ -6,7 +6,8 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
 from spacy.tokens import Doc
-from torch import Tensor
+
+from Thesaurus import Thesaurus, build_thesaurus_from_name
 
 # Load spaCy for tokenization (exact matching)
 spacy.prefer_gpu()
@@ -35,21 +36,18 @@ def hybrid_similarity(doc, concept, doc_embedding, concept_embedding, exact_weig
     # Hybrid score
     return (exact_weight * exact_score) + (semantic_weight * semantic_score)
 
-def link_document_coll_with_thesaurus(db: database.StandardDatabase, thesaurus_name: str,
+
+def link_document_coll_with_thesaurus(db: database.StandardDatabase, thesaurus: Thesaurus,
                                       document_collection_name: str):
     """
     Links documents to thesaurus terms using hybrid similarity.
     """
     edge_collection_name = f"{document_collection_name}_linking"
 
-    if not db.has_collection(thesaurus_name):
-        print(f"The {thesaurus_name} collection is not in the database")
-        return
     if not db.has_collection(document_collection_name):
         print(f"The {document_collection_name} collection is not in the database")
         return
 
-    thesaurus_coll = db.collection(thesaurus_name)
     document_collection = db.collection(document_collection_name)
 
     if db.has_collection(edge_collection_name):
@@ -66,8 +64,7 @@ def link_document_coll_with_thesaurus(db: database.StandardDatabase, thesaurus_n
     nlp_concepts: list[Doc] = list(nlp.pipe([concept["name"] for concept in concepts]))
     concepts, nlp_concepts = cleanup_term_list(concepts, nlp_concepts) # Removing unwanted concepts and tokens
 
-    trf_concepts: list[np.ndarray[tuple, np.dtype]] = [sentence_model.encode(concept.text, convert_to_tensor=False)
-                                                       for concept in nlp_concepts]
+    trf_concepts: list[np.ndarray[tuple, np.dtype]] = [sentence_model.encode(concept.text, convert_to_tensor=False) for concept in nlp_concepts]
     print("Done")
     # Create edges based on hybrid similarity
     documents = list(document_collection.all())
@@ -155,13 +152,16 @@ def link_all_notices() -> None:
         if db.has_collection(edge_coll):
             db.collection(edge_coll).truncate()
 
-    thesaurus_collections = [
-        collection["name"]
-        for collection in db.collections()
-        if collection["name"].startswith("th") and "_relations" not in collection["name"]
-    ]
+    thesaurus_list : list[Thesaurus] = []
+    for theso_name in getenv("THESO_COLLECTIONS").split(","):
+        if not db.has_collection(theso_name):
+            print(f"Thesaurus '{theso_name}' does not exist in the database, ignoring it")
+        else:
+            thesaurus_list.append(build_thesaurus_from_name(db, theso_name))
 
     for document_collection in notice_collections:
-        for theso_collection in thesaurus_collections:
-            print(theso_collection)
-            link_document_coll_with_thesaurus(db, theso_collection, document_collection)
+        if not db.has_collection(document_collection):
+            print(f"Collection '{document_collection}' does not exist in the database, ignoring it")
+        else:
+            for theso in thesaurus_list:
+                link_document_coll_with_thesaurus(db, theso, document_collection)
