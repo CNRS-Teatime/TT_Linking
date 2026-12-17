@@ -37,7 +37,7 @@ def hybrid_similarity(doc, concept, doc_embedding, concept_embedding, exact_weig
     return (exact_weight * exact_score) + (semantic_weight * semantic_score)
 
 
-def link_document_coll_with_thesaurus(db: database.StandardDatabase, thesaurus: Thesaurus,
+def link_document_coll_with_thesaurus(db: database.StandardDatabase, thesaurus: str,
                                       document_collection_name: str):
     """
     Links documents to thesaurus terms using hybrid similarity.
@@ -48,7 +48,12 @@ def link_document_coll_with_thesaurus(db: database.StandardDatabase, thesaurus: 
         print(f"The {document_collection_name} collection is not in the database")
         return
 
+    if not db.has_collection(thesaurus):
+        print(f"The {thesaurus} collection is not in the database")
+        return
+
     document_collection = db.collection(document_collection_name)
+    thesaurus_coll = db.collection(thesaurus)
 
     if db.has_collection(edge_collection_name):
         edge_collection: database.StandardCollection = db.collection(edge_collection_name)
@@ -69,40 +74,42 @@ def link_document_coll_with_thesaurus(db: database.StandardDatabase, thesaurus: 
     # Create edges based on hybrid similarity
     documents = list(document_collection.all())
     for document in documents:
-        for question in document: # Each document is a JSON file with questions as the highest order field
-            if question in ["HOW", "WHERE", "WHEN", "WHO", "WHY", "WHICH", "WHAT"]:
-                for source in document[question]:
-                    if document[question][source]["value"] is not None and document[question][source]["value"].replace(" ", "") != "" and len(document[question][source]["value"]) > 2 or document[question][source]["value"].replace('.', '').isdigit():
-                        # Ignoring small or empty fields or numerical values
-                        text = nlp(document[question][source]["value"])
-                        chunks = []
-                        if len(text) > MAX_LENGTH:  # We have to many tokens
-                            for i in range(0, len(text), MAX_LENGTH):
-                                chunks.append(text[i: i + MAX_LENGTH])
-                        else:
-                            chunks.append(text)
-                        if len(text) > 0:
-                            for chunk in chunks:
-                                doc_embedding = sentence_model.encode(chunk.text, convert_to_tensor=False)
-                                for j, concept in enumerate(nlp_concepts):
-                                    score = hybrid_similarity(chunk, concept, doc_embedding, trf_concepts[j],
-                                                              exact_weight=EXACT_WEIGHT,
-                                                              semantic_weight=1 - EXACT_WEIGHT)
-                                    if score > 0.6:  # Arbitrary hreshold for creating a link
-                                        # Edges contain provenance information for safekeeping
-                                        edge = {
-                                            "_from": document['_id'],
-                                            "_to": concepts[j]['_id'],
-                                            "question": question,
-                                            "source": source,
-                                            "score": str(score),
-                                            "type": "hybrid_similarity",
-                                            "exact_weight": str(EXACT_WEIGHT),
-                                            "semantic_weight": str(1 - EXACT_WEIGHT)
-                                        }
-                                        print(f"{text.text} <=> {concept.text} = {score}")
-                                        print(concepts[j]["name"])
-                                        edge_collection.insert(edge)
+        for question in document["CH_Process_Event"]: # Each document is a JSON file with questions as the highest order field
+            if question in ["HOW"]:
+                for element in document["CH_Process_Event"][question]:
+                    for source in element:
+                        if source == "technique":
+                            if element[source] is not None and element[source].replace(" ", "") != "" and len(element[source]) > 2 or element[source].replace('.', '').isdigit():
+                                # Ignoring small or empty fields or numerical values
+                                text = nlp(element[source])
+                                chunks = []
+                                if len(text) > MAX_LENGTH:  # We have to many tokens
+                                    for i in range(0, len(text), MAX_LENGTH):
+                                        chunks.append(text[i: i + MAX_LENGTH])
+                                else:
+                                    chunks.append(text)
+                                if len(text) > 0:
+                                    for chunk in chunks:
+                                        doc_embedding = sentence_model.encode(chunk.text, convert_to_tensor=False)
+                                        for j, concept in enumerate(nlp_concepts):
+                                            score = hybrid_similarity(chunk, concept, doc_embedding, trf_concepts[j],
+                                                                      exact_weight=EXACT_WEIGHT,
+                                                                      semantic_weight=1 - EXACT_WEIGHT)
+                                            if score > 0.6:  # Arbitrary hreshold for creating a link
+                                                # Edges contain provenance information for safekeeping
+                                                edge = {
+                                                    "_from": document['_id'],
+                                                    "_to": concepts[j]['_id'],
+                                                    "question": question,
+                                                    "source": source,
+                                                    "score": str(score),
+                                                    "type": "hybrid_similarity",
+                                                    "exact_weight": str(EXACT_WEIGHT),
+                                                    "semantic_weight": str(1 - EXACT_WEIGHT)
+                                                }
+                                                print(f"{text.text} <=> {concept.text} = {score}")
+                                                print(concepts[j]["name"])
+                                                edge_collection.insert(edge)
 
 
 def cleanup_term_list(concepts : list, nlp_doc_list: list[Doc]) -> tuple[list, list[Doc]]:
@@ -152,16 +159,9 @@ def link_all_notices() -> None:
         if db.has_collection(edge_coll):
             db.collection(edge_coll).truncate()
 
-    thesaurus_list : list[Thesaurus] = []
-    for theso_name in getenv("THESO_COLLECTIONS").split(","):
-        if not db.has_collection(theso_name):
-            print(f"Thesaurus '{theso_name}' does not exist in the database, ignoring it")
-        else:
-            thesaurus_list.append(build_thesaurus_from_name(db, theso_name))
+    thesaurus_collections = getenv("THESO_COLLECTIONS").split(",")
 
     for document_collection in notice_collections:
-        if not db.has_collection(document_collection):
-            print(f"Collection '{document_collection}' does not exist in the database, ignoring it")
-        else:
-            for theso in thesaurus_list:
-                link_document_coll_with_thesaurus(db, theso, document_collection)
+        for theso_collection in thesaurus_collections:
+            print(theso_collection)
+            link_document_coll_with_thesaurus(db, theso_collection, document_collection)
