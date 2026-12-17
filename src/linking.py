@@ -1,3 +1,4 @@
+import datetime
 from os import getenv
 from arango import ArangoClient, database
 from dotenv import load_dotenv
@@ -6,8 +7,6 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
 from spacy.tokens import Doc
-
-from Thesaurus import Thesaurus, build_thesaurus_from_name
 
 # Load spaCy for tokenization (exact matching)
 spacy.prefer_gpu()
@@ -36,6 +35,73 @@ def hybrid_similarity(doc, concept, doc_embedding, concept_embedding, exact_weig
     # Hybrid score
     return (exact_weight * exact_score) + (semantic_weight * semantic_score)
 
+def link_kg_node_with_thesaurus(db: database.StandardDatabase, thesaurus: str,
+                                      document_collection_name: str):
+
+    edge_collection_name = f"{document_collection_name}_linking"
+
+    if not db.has_collection(document_collection_name):
+        print(f"The {document_collection_name} collection is not in the database")
+        return
+
+    if not db.has_collection(thesaurus):
+        print(f"The {thesaurus} collection is not in the database")
+        return
+
+    document_collection = db.collection(document_collection_name)
+    thesaurus_coll = db.collection(thesaurus)
+
+    if db.has_collection(edge_collection_name):
+        edge_collection: database.StandardCollection = db.collection(edge_collection_name)
+    else:
+        edge_collection: database.StandardCollection = db.create_collection(edge_collection_name, edge=True)
+
+    concepts = list(thesaurus_coll.all())
+
+    # Concepts will be parsed repeatedly so we store their tokenized and vectorized representation in advance
+    # to prevent a great deal of unnecessary computations
+    print("Tokenizing and encoding concepts")
+
+    nlp_concepts: list[Doc] = list(nlp.pipe([concept["name"] for concept in concepts]))
+    concepts, nlp_concepts = cleanup_term_list(concepts, nlp_concepts)  # Removing unwanted concepts and tokens
+
+    trf_concepts: list[np.ndarray[tuple, np.dtype]] = [sentence_model.encode(concept.text, convert_to_tensor=False) for
+                                                       concept in nlp_concepts]
+    print("Done")
+    # Create edges based on hybrid similarity
+    documents = list(document_collection.all())
+    date = str(datetime.datetime.now())
+
+    for doc in documents:
+        # Ignoring small or empty fields or numerical values
+        text = nlp(doc["value"])
+        chunks = []
+        if len(text) > MAX_LENGTH:  # We have to many tokens
+            for i in range(0, len(text), MAX_LENGTH):
+                chunks.append(text[i: i + MAX_LENGTH])
+        else:
+            chunks.append(text)
+        if len(text) > 0:
+            for chunk in chunks:
+                doc_embedding = sentence_model.encode(chunk.text, convert_to_tensor=False)
+                for j, concept in enumerate(nlp_concepts):
+                    score = hybrid_similarity(chunk, concept, doc_embedding, trf_concepts[j],
+                                              exact_weight=EXACT_WEIGHT,
+                                              semantic_weight=1 - EXACT_WEIGHT)
+                    if score > 0.6:  # Arbitrary hreshold for creating a link
+                        # Edges contain provenance information for safekeeping
+                        edge = {
+                            "_from": doc['_id'],
+                            "_to": concepts[j]['_id'],
+                            "score": str(score),
+                            "type": "hybrid_similarity",
+                            "date_of_linking": date,
+                            "exact_weight": str(EXACT_WEIGHT),
+                            "semantic_weight": str(1 - EXACT_WEIGHT)
+                        }
+                        print(f"{text.text} <=> {concept.text} = {score}")
+                        print(concepts[j]["name"])
+                        edge_collection.insert(edge)
 
 def link_document_coll_with_thesaurus(db: database.StandardDatabase, thesaurus: str,
                                       document_collection_name: str):
@@ -164,4 +230,4 @@ def link_all_notices() -> None:
     for document_collection in notice_collections:
         for theso_collection in thesaurus_collections:
             print(theso_collection)
-            link_document_coll_with_thesaurus(db, theso_collection, document_collection)
+            link_kg_node_with_thesaurus(db, theso_collection, document_collection)
